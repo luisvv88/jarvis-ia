@@ -2,6 +2,7 @@ import os
 import json
 import sys
 from pathlib import Path
+import json as json_module
 
 # Load config early to determine GPU acceleration settings
 _gpu_enabled = False
@@ -24,9 +25,7 @@ if _gpu_enabled:
         "--enable-gpu-rasterization "
         "--enable-zero-copy "
         "--num-raster-threads=4 "
-        "--renderer-process-limit=1 "
-        "--disable-site-isolation-trials "
-        "--js-flags=--max-old-space-size=256"
+        "--js-flags=--max-old-space-size=1024"
     )
     # Enable hardware acceleration backends for Qt
     os.environ["QSG_RHI_BACKEND"] = "d3d11" # Force Direct3D 11 for hardware rendering on Windows
@@ -37,7 +36,6 @@ else:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
         "--enable-low-end-device-mode "
         "--renderer-process-limit=1 "
-        "--disable-site-isolation-trials "
         "--js-flags=--max-old-space-size=64 "
         "--disable-gpu-shader-disk-cache "
         "--disable-dev-shm-usage "
@@ -62,37 +60,6 @@ from PyQt6.QtCore import QMetaObject, Qt
 
 import traceback
 from pathlib import Path
-
-# --- PARCHE GLOBAL PARA ESCRITURA EN PYAUTOGUI ---
-# Asegura que todas las acciones de escritura de JARVIS sean en minúsculas,
-# sin tildes, y desactivando Bloq Mayús si el usuario lo dejó encendido.
-try:
-    import pyautogui
-    import ctypes
-    import unicodedata
-    
-    _original_write = pyautogui.write
-    
-    def _safe_write(message, *args, **kwargs):
-        # 1. Apagar Bloq Mayús si está encendido
-        VK_CAPITAL = 0x14
-        if ctypes.windll.user32.GetKeyState(VK_CAPITAL) & 1:
-            pyautogui.press('capslock')
-            
-        # 2. Convertir el texto a minúsculas
-        msg = str(message).lower()
-        
-        # 3. Eliminar tildes y acentos (Normalización NFD y filtrado de marcas no espaciadas)
-        msg = ''.join(c for c in unicodedata.normalize('NFD', msg) if unicodedata.category(c) != 'Mn')
-        
-        # 4. Escribir usando el método original
-        return _original_write(msg, *args, **kwargs)
-        
-    pyautogui.write = _safe_write
-    pyautogui.typewrite = _safe_write
-except Exception as e:
-    print(f"[Core] No se pudo aplicar el parche de escritura segura: {e}")
-# ---------------------------------------------------
 
 # ── Dedicated thread pool for tool execution — prevents starvation ────────────
 _TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="jarvis-tool")
@@ -210,12 +177,10 @@ try:
     from actions.file_controller   import file_controller
 except ImportError:
     file_controller = None
-
 try:
-    from actions.code_helper import code_helper
+    from actions.code_helper       import code_helper
 except ImportError:
     code_helper = None
-
 try:
     from actions.dev_agent         import dev_agent
 except ImportError:
@@ -404,8 +369,21 @@ except Exception:
     pass
 
 # ── Suppress console windows from all child subprocesses ─────────────────────
-# Disabled global Popen patch to allow interactive GUI applications (cmd, notepad, etc.) to show on screen.
-# Background CLI tasks already use CREATE_NO_WINDOW explicitly in actions/terminal_agent.py.
+if sys.platform == "win32":
+    try:
+        import ctypes as _ctypes
+        if _ctypes.windll.kernel32.GetConsoleWindow() == 0:
+            import subprocess as _sp
+            _CREATE_NO_WINDOW = 0x08000000
+            _orig_Popen = _sp.Popen
+            class _NoCmdPopen(_orig_Popen):
+                def __init__(self, *args, **kwargs):
+                    kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_NO_WINDOW
+                    super().__init__(*args, **kwargs)
+            _sp.Popen = _NoCmdPopen
+            print("[JARVIS] subprocess.Popen patched: CREATE_NO_WINDOW active")
+    except Exception as _e:
+        print(f"[JARVIS] Could not patch subprocess: {_e}")
 
 LIVE_MODEL          = "models/gemini-2.5-flash-native-audio-preview-12-2025"
 CHANNELS            = 1
@@ -446,15 +424,7 @@ def _get_jarvis_voice() -> str:
 
 def _load_system_prompt() -> str:
     try:
-        prompt_text = PROMPT_PATH.read_text(encoding="utf-8")
-        try:
-            cfg = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
-            user_name = cfg.get("user_name", "Señor").strip()
-            if user_name:
-                prompt_text += f"\n\n## PERSONALIZACIÓN DEL USUARIO\nEl nombre del usuario es '{user_name}'. Dirígete a él como '{user_name}' (o variantes cortas respetuosas como 'señor {user_name}') de manera leal y natural en cada interacción, a menos que él te pida explícitamente cambiar su nombre."
-        except Exception:
-            pass
-        return prompt_text
+        return PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
         return (
             "You are JARVIS, Tony Stark's AI assistant. "
@@ -470,56 +440,6 @@ def _clean_transcript(text: str) -> str:
     return text.strip()
 
 TOOL_DECLARATIONS = [
-    {
-        "name": "activate_protocol",
-        "description": "Activa un Workspace o Protocolo de Entorno configurado por el usuario. Usa esta herramienta cuando el usuario te pida activar un protocolo (ej. 'Protocolo Trabajo', 'Modo Ocio').",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "protocol_name": {"type": "STRING", "description": "El nombre del protocolo a activar."}
-            }
-        }
-    },
-    {
-        "name": "show_hologram",
-        "description": "Muestra información visual, noticias, artículos web o imágenes en un widget holográfico flotante dorado.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "url": {"type": "STRING", "description": "URL a mostrar (opcional, ej. para noticias o web)"},
-                "html": {"type": "STRING", "description": "Contenido HTML a renderizar (opcional)"}
-            }
-        }
-    },
-    {
-        "name": "get_current_time",
-        "description": (
-            "Obtiene la fecha y hora actual exacta. "
-            "DEBES USAR SIEMPRE esta herramienta antes de responder cualquier pregunta sobre la hora "
-            "o el día, o antes de establecer alarmas/recordatorios."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {}
-        }
-    },
-    {
-        "name": "camera_bus",
-        "description": (
-            "Controla el subsistema de pilotaje y navegación gestual por cámara de JARVIS. "
-            "Permite activar, desactivar o alternar el control gestual del mouse usando la webcam en segundo plano."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "action": {
-                    "type": "STRING",
-                    "description": "enable (activar/conectar cámara gestual) | disable (desactivar/apagar cámara gestual) | toggle (alternar estado)"
-                }
-            },
-            "required": ["action"]
-        }
-    },
     {
         "name": "jarvis_ui_control",
         "description": (
@@ -559,33 +479,6 @@ TOOL_DECLARATIONS = [
                 }
             },
             "required": ["app_name"]
-        }
-    },
-    {
-        "name": "window_control",
-        "description": "Maximiza, minimiza, cierra o mueve ventanas en la PC (ej: opera, chrome). También puede cerrar pestañas (close_tab).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "sub_action": {"type": "STRING", "description": "maximize | minimize | close | close_tab | move_monitor"},
-                "target": {"type": "STRING", "description": "Nombre de la app (ej: opera)"},
-                "monitor": {"type": "STRING", "description": "Número de monitor (1 o 2) solo para move_monitor"}
-            },
-            "required": ["sub_action", "target"]
-        }
-    },
-    {
-        "name": "app_macro",
-        "description": "Automatiza clics paso a paso en programas (ej. cambiar fuente/tamaño en Word).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "app": {"type": "STRING", "description": "Nombre de la aplicación (ej: Word)"},
-                "action": {"type": "STRING", "description": "Macro a ejecutar: change_font"},
-                "font_name": {"type": "STRING", "description": "Nombre de la fuente (ej: Arial)"},
-                "font_size": {"type": "STRING", "description": "Tamaño de la fuente (ej: 11)"}
-            },
-            "required": ["app", "action"]
         }
     },
     {
@@ -760,25 +653,18 @@ TOOL_DECLARATIONS = [
     {
         "name": "file_controller",
         "description": (
-            "ESTRICTAMENTE OBLIGATORIO - SECUENCIA DE BÚSQUEDA Y MANEJO DE ARCHIVOS:\n"
-            "1. Cuando el usuario pida buscar un archivo, PREGÚNTALE EN QUÉ CARPETA ESTÁ.\n"
-            "2. Usa `action='gui_search'` con filename y folder.\n"
-            "3. Lee la lista de encontrados. Si el usuario elige uno por posición (ej: 'el primero', 'el 5to'), DIME EL NOMBRE EXACTO DEL ARCHIVO Y PREGUNTA SI ES EL CORRECTO **ANTES** DE COPIARLO.\n"
-            "4. SOLO TRAS CONFIRMAR que es el correcto, usa `action='select_and_copy'` con el `filepath` exacto.\n"
-            "5. Luego de copiarlo, pregúntale si quiere ABRIRLO o ENVIARLO POR WHATSAPP.\n\n"
-            "Además, gestiona archivos locales: list, create, delete, move, copy, rename, read, edit, etc."
+            "Manages files and folders: list, create, delete (to recycle bin), move, copy, rename, read, write, find, disk usage. "
+            "Use action=find with name + path to locate files by name in any directory (desktop, downloads, etc.). "
+            "After finding a file, pass the returned path to another tool to act on it."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | edit | find | largest | disk_usage | organize_desktop | info | gui_search | select_and_copy | open_file"},
+                "action":      {"type": "STRING", "description": "list | create_file | create_folder | delete (mueve a papelera) | move | copy | rename | read | write | edit | find | largest | disk_usage | organize_desktop | info"},
                 "path":        {"type": "STRING", "description": "File/folder path or shortcut: desktop, downloads, documents, home"},
                 "destination": {"type": "STRING", "description": "Destination path for move/copy"},
                 "new_name":    {"type": "STRING", "description": "New name for rename"},
                 "content":     {"type": "STRING", "description": "Content for create_file/write"},
-                "filename":    {"type": "STRING", "description": "Nombre del archivo a buscar (para gui_search)"},
-                "folder":      {"type": "STRING", "description": "Carpeta (ej: 'Descargas') (para gui_search)"},
-                "filepath":    {"type": "STRING", "description": "Ruta absoluta (para select_and_copy u open_file)"},
                 "name":        {"type": "STRING", "description": "File name to search for"},
                 "extension":   {"type": "STRING", "description": "File extension to search (e.g. .pdf)"},
                 "count":       {"type": "INTEGER", "description": "Number of results for largest"},
@@ -2105,26 +1991,9 @@ class JarvisLive:
         self.ui             = ui
         self.session        = None
         self.is_sleeping    = False
-        # Cargar sensibilidad del micrófono (puerta de ruido) de la configuración
-        cfg_keys = {}
-        if API_CONFIG_PATH.exists():
-            try:
-                cfg_keys = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        self.noise_gate_threshold = float(cfg_keys.get("mic_sensitivity", 0.003))
-        self.last_speech_time     = 0.0
-        self._is_transmitting_turn = False
-
         self.vosk_recognizer = None
-        try:
-            import vosk
-            if os.path.exists("config/vosk_model"):
-                model = vosk.Model("config/vosk_model")
-                self.vosk_recognizer = vosk.KaldiRecognizer(model, 16000)
-                print("[JARVIS] Modelo Vosk cargado para Modo Suspensión.")
-        except Exception as e:
-            print(f"[JARVIS] No se pudo cargar Vosk: {e}")
+        # Iniciar carga o descarga de Vosk en segundo plano para no congelar la UI
+        threading.Thread(target=self._init_vosk, daemon=True).start()
         self.audio_in_queue = None
         # Iniciar scheduler y motor de reglas en background al arrancar JARVIS
         start_runner(player=ui, speak=None)
@@ -2142,6 +2011,32 @@ class JarvisLive:
         self._reconnect_event: asyncio.Event | None = None
         self._first_connect = True  # flag for auto morning brief + guardian start
 
+    def _init_vosk(self):
+        try:
+            import vosk
+            import os
+            model_path = "config/vosk_model"
+            if not os.path.exists(model_path):
+                self.ui.write_log("SYS: Descargando modelo Vosk local (39MB)...")
+                import urllib.request
+                import zipfile
+                import shutil
+                url = "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip"
+                zip_path = "vosk_model.zip"
+                urllib.request.urlretrieve(url, zip_path)
+                with zipfile.ZipFile(zip_path, 'r') as z:
+                    z.extractall("config")
+                extract_path = "config/vosk-model-small-es-0.42"
+                os.rename(extract_path, model_path)
+                os.remove(zip_path)
+                self.ui.write_log("SYS: Modelo Vosk local descargado.")
+            
+            model = vosk.Model(model_path)
+            self.vosk_recognizer = vosk.KaldiRecognizer(model, 16000)
+            print("[JARVIS] Modelo Vosk cargado para Modo Suspensión.")
+        except Exception as e:
+            print(f"[JARVIS] Error con Vosk IA local: {e}")
+
     def _inject_text(self, text: str):
         """Thread-safe injection of a text message into the current live session."""
         if self._loop and self.session and not self._is_speaking:
@@ -2157,10 +2052,6 @@ class JarvisLive:
         """Called from UI thread when user saves settings. Triggers session reconnect."""
         global _cached_api_key
         _cached_api_key = None  # Invalidate cached key so new one is loaded on reconnect
-        
-        # Actualizar dinámicamente la puerta de ruido sin reiniciar
-        self.noise_gate_threshold = float(cfg.get("mic_sensitivity", 0.003))
-        
         print("[JARVIS] ⚙️ Config actualizada — reconectando sesión...")
         self.ui.write_log("SYS: Aplicando nueva configuración...")
         if self._reconnect_event and self._loop:
@@ -2175,22 +2066,6 @@ class JarvisLive:
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
-
-        if getattr(self, "is_sleeping", False):
-            # Check if text contains wake word or despierta
-            text_lower = text.lower()
-            if any(w in text_lower for w in ["despierta", "despiertate", "despiértate", "despertar", "jarvis", "wake up"]):
-                self.is_sleeping = False
-                self.ui.set_state("LISTENING")
-                self.ui.write_log("SYS: 🟢 ¡Despierto por comando de texto!")
-                # Play sound
-                try:
-                    import winsound
-                    winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC)
-                except: pass
-            else:
-                self.ui.write_log("SYS: 💤 Jarvis está en modo suspensión. Di 'JARVIS' o escribe 'despierta' para despertarlo.")
-                return
 
         # Audio file: process with Gemini Vision (not the realtime audio session)
         if text.startswith("[AUDIO_FILE]"):
@@ -2278,6 +2153,18 @@ class JarvisLive:
         (caller should skip sending the text to Gemini in that case).
         """
         text_lower = user_text.lower()
+
+        # ── Modo suspensión ───────────────────────────────────────────────────
+        if any(p in text_lower for p in ["entra en modo suspensión", "suspender", "silenciar micrófono", "modo suspensión"]):
+            self.is_sleeping = True
+            self.ui.set_state("MUTED")
+            self.ui.write_log("SYS: 💤 Entrando en suspensión local.")
+            try:
+                import winsound
+                winsound.Beep(400, 200)
+                winsound.Beep(300, 200)
+            except: pass
+            return True
 
         # ── Accessibility quick triggers ──────────────────────────────────────
         if any(p in text_lower for p in ["activar seguimiento ocular", "iniciar eye tracking",
@@ -2417,6 +2304,8 @@ class JarvisLive:
                 except Exception:
                     break
         self.set_speaking(False)
+        if self._turn_done_event:
+            self._turn_done_event.set()
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
@@ -2544,27 +2433,6 @@ class JarvisLive:
 
 
 
-        if name == "activate_protocol":
-            protocol_name = args.get("protocol_name", "")
-            try:
-                from core.protocols import get_protocol
-                instructions = get_protocol(protocol_name)
-                if instructions:
-                    return types.FunctionResponse(
-                        id=fc.id, name=name,
-                        response={"result": f"Protocolo '{protocol_name}' encontrado. INSTRUCCIONES DEL USUARIO (DEBES EJECUTARLAS INMEDIATAMENTE USANDO TUS HERRAMIENTAS): {instructions}"}
-                    )
-                else:
-                    return types.FunctionResponse(
-                        id=fc.id, name=name,
-                        response={"result": f"No se encontró el protocolo llamado '{protocol_name}'."}
-                    )
-            except Exception as e:
-                return types.FunctionResponse(
-                    id=fc.id, name=name,
-                    response={"result": f"Error loading protocol: {e}"}
-                )
-
         if name == "shutdown_jarvis":
             self.ui.write_log("SYS: Apagando JARVIS...")
             # Must quit from Qt main thread — signals are thread-safe
@@ -2572,18 +2440,6 @@ class JarvisLive:
             return types.FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "Apagando JARVIS. ¡Hasta luego, señor!"}
-            )
-
-        if name == "show_hologram":
-            url = args.get("url", "")
-            html = args.get("html", "")
-            
-            # Use Qt thread-safe signal instead of call_soon_threadsafe
-            self.ui._win._holo_sig.emit(url, html)
-            
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": "Widget holográfico mostrado al usuario con éxito."}
             )
 
         if name == "save_memory":
@@ -2604,14 +2460,7 @@ class JarvisLive:
         result = "Done."
 
         try:
-            if name == "get_current_time":
-                from datetime import datetime
-                _load_tz()
-                now = datetime.now(_BA_TZ)
-                time_str = now.strftime("%A, %d %B %Y — %I:%M:%S %p")
-                result = f"La hora actual exacta es: {time_str}"
-                
-            elif name == "open_app":
+            if name == "open_app":
                 r = await loop.run_in_executor(_TOOL_EXECUTOR, lambda: open_app(parameters=args, response=None, player=self.ui))
                 result = r or f"Opened {args.get('app_name')}."
 
@@ -2619,14 +2468,6 @@ class JarvisLive:
                 self.is_sleeping = True
                 self.ui.write_log("SYS: 💤 Entrando en suspensión local.")
                 self.ui.set_state("MUTED")
-                # Immediately empty the audio in queue to stop any playing/queued audio
-                if self.audio_in_queue:
-                    while not self.audio_in_queue.empty():
-                        try:
-                            self.audio_in_queue.get_nowait()
-                        except Exception:
-                            break
-                self.set_speaking(False)
                 result = "Entrando en suspensión absoluta. Cortando transmisión a la nube hasta escuchar 'JARVIS'."
 
             elif name == "weather_report":
@@ -2704,25 +2545,27 @@ class JarvisLive:
                         result = f"Error en control de volumen: {ve}"
                 else:
                     if action in ["window_minimize", "minimize"]:
-                        if gw:
-                            try:
-                                window = gw.getActiveWindow()
-                                if window: window.minimize()
-                                result = "Ventana minimizada."
-                            except Exception as e:
-                                result = f"Error al minimizar: {e}"
-                        else:
-                            result = "Librería pygetwindow no disponible."
+                        try:
+                            import ctypes
+                            hwnd = ctypes.windll.user32.GetForegroundWindow()
+                            if hwnd:
+                                ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6
+                                result = "Ventana activa minimizada."
+                            else:
+                                result = "No se encontró ninguna ventana activa."
+                        except Exception as e:
+                            result = f"Error al minimizar: {e}"
                     elif action in ["window_maximize", "maximize"]:
-                        if gw:
-                            try:
-                                window = gw.getActiveWindow()
-                                if window: window.maximize()
-                                result = "Ventana maximizada."
-                            except Exception as e:
-                                result = f"Error al maximizar: {e}"
-                        else:
-                            result = "Librería pygetwindow no disponible."
+                        try:
+                            import ctypes
+                            hwnd = ctypes.windll.user32.GetForegroundWindow()
+                            if hwnd:
+                                ctypes.windll.user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE = 3
+                                result = "Ventana activa maximizada."
+                            else:
+                                result = "No se encontró ninguna ventana activa."
+                        except Exception as e:
+                            result = f"Error al maximizar: {e}"
                     else:
                         r = await loop.run_in_executor(_TOOL_EXECUTOR, lambda: computer_settings(parameters=args, response=None, player=self.ui))
                         result = r or "Done."
@@ -2760,11 +2603,6 @@ class JarvisLive:
 
             elif name == "computer_control":
                 r = await loop.run_in_executor(_TOOL_EXECUTOR, lambda: computer_control(parameters=args, player=self.ui))
-                result = r or "Done."
-
-            elif name == "app_macro":
-                from actions.app_macro import app_macro
-                r = await loop.run_in_executor(_TOOL_EXECUTOR, lambda: app_macro(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "game_updater":
@@ -2919,10 +2757,11 @@ class JarvisLive:
             elif name == "jarvis_ui_control":
                 action_ui = args.get("action", "").lower()
                 widget_name = args.get("widget", "").lower()
+                from PyQt6.QtCore import QTimer
                 if action_ui == "minimize":
                     try:
                         if hasattr(self.ui, "_win") and hasattr(self.ui._win, "showMinimized"):
-                            QMetaObject.invokeMethod(self.ui._win, "showMinimized", Qt.ConnectionType.QueuedConnection)
+                            QTimer.singleShot(0, self.ui._win.showMinimized)
                         elif hasattr(self.ui, "root") and hasattr(self.ui.root, "iconify"):
                             self.ui.root.after(0, self.ui.root.iconify)
                         result = "Interfaz de usuario minimizada."
@@ -2931,8 +2770,8 @@ class JarvisLive:
                 elif action_ui == "restore":
                     try:
                         if hasattr(self.ui, "_win") and hasattr(self.ui._win, "showNormal"):
-                            QMetaObject.invokeMethod(self.ui._win, "showNormal", Qt.ConnectionType.QueuedConnection)
-                            QMetaObject.invokeMethod(self.ui._win, "activateWindow", Qt.ConnectionType.QueuedConnection)
+                            QTimer.singleShot(0, self.ui._win.showNormal)
+                            QTimer.singleShot(0, self.ui._win.activateWindow)
                         elif hasattr(self.ui, "root") and hasattr(self.ui.root, "deiconify"):
                             def _restore():
                                 self.ui.root.deiconify()
@@ -2950,8 +2789,8 @@ class JarvisLive:
                         if action_ui == "show":
                             try:
                                 if hasattr(self.ui, "_win") and hasattr(self.ui._win, "showNormal"):
-                                    QMetaObject.invokeMethod(self.ui._win, "showNormal", Qt.ConnectionType.QueuedConnection)
-                                    QMetaObject.invokeMethod(self.ui._win, "activateWindow", Qt.ConnectionType.QueuedConnection)
+                                    QTimer.singleShot(0, self.ui._win.showNormal)
+                                    QTimer.singleShot(0, self.ui._win.activateWindow)
                                 elif hasattr(self.ui, "root") and hasattr(self.ui.root, "deiconify"):
                                     def _restore():
                                         self.ui.root.deiconify()
@@ -3014,91 +2853,92 @@ class JarvisLive:
         loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
+            import json
             if getattr(self, "is_sleeping", False):
                 if getattr(self, "vosk_recognizer", None):
                     audio_data = indata.tobytes()
                     if self.vosk_recognizer.AcceptWaveform(audio_data):
                         res = json.loads(self.vosk_recognizer.Result())
                         text = res.get("text", "")
-                        if "jarvis" in text.lower():
+                        if "jarvis" in text.lower() or "despierta" in text.lower():
                             self.is_sleeping = False
                             self.ui.set_state("LISTENING")
                             self.ui.write_log("SYS: 🟢 ¡Despierto!")
                             try:
                                 import winsound
-                                winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC)
+                                winsound.Beep(500, 200)
+                                winsound.Beep(700, 200)
                             except: pass
                 return
 
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
-            if not jarvis_speaking and not self.ui.muted:
+            if not self.ui.muted:
                 # Calculate RMS audio level for sphere visualization
-                rms = 0.0
                 try:
                     rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2))) / 32768.0
                     self.ui.set_audio_level(min(1.0, rms * 18))
                 except Exception:
                     pass
-
-                # Filtro de Puerta de Ruido Adaptativo (VAD local dinámico en tiempo real)
-                import time
-                now = time.time()
-                threshold = getattr(self, "noise_gate_threshold", 0.003)
-                
-                # Inicializar y actualizar el piso de ruido dinámico (rolling minimum)
-                if not hasattr(self, "_noise_floor_samples"):
-                    self._noise_floor_samples = []
-                    self._last_noise_floor_update = now
-                
-                # Tomar muestra cada 100ms
-                if now - getattr(self, "_last_noise_floor_update", 0.0) > 0.1:
-                    self._noise_floor_samples.append(rms)
-                    self._last_noise_floor_update = now
-                    # Mantener últimas 50 muestras (~5 segundos)
-                    if len(self._noise_floor_samples) > 50:
-                        self._noise_floor_samples.pop(0)
-                    
-                    # El ruido base ambiental es el mínimo RMS de los últimos 5s
-                    self._ambient_noise_floor = min(self._noise_floor_samples)
-                
-                ambient_floor = getattr(self, "_ambient_noise_floor", 0.001)
-                # Si el usuario configura una sensibilidad alta (umbral muy bajo < 0.001), respetamos su umbral exacto
-                # De lo contrario, usamos un multiplicador dinámico optimizado de 1.3 (antes 1.5) para mayor responsividad
-                if threshold < 0.0012:
-                    dynamic_threshold = threshold
-                else:
-                    dynamic_threshold = max(threshold, ambient_floor * 1.3)
-                
-                if rms > dynamic_threshold:
-                    self.last_speech_time = now
-
-                # Si estamos dentro del tiempo de resaca (hangover) de 0.8s
-                if now - getattr(self, "last_speech_time", 0.0) < 0.8:
-                    data = indata.tobytes()
-                    def _safe_put(q, item):
-                        try:
-                            q.put_nowait(item)
-                        except Exception:
-                            pass
-                    
-                    # Transmitimos en tiempo real (0 latencia) sin bloqueos ni biometría
-                    loop.call_soon_threadsafe(
-                        _safe_put, self.out_queue, {"data": data, "mime_type": "audio/pcm"}
-                    )
-                else:
-                    # Descartar paquete en silencio para evitar alucinaciones en la nube
-                    pass
+                data = indata.tobytes()
+                # Silently drop if queue is full (during long tool calls)
+                def _safe_put(q, item):
+                    try:
+                        q.put_nowait(item)
+                    except Exception:
+                        pass  # Queue full — discard; prevents QueueFull crash
+                loop.call_soon_threadsafe(
+                    _safe_put, self.out_queue, {"data": data, "mime_type": "audio/pcm"}
+                )
             elif jarvis_speaking:
                 # When JARVIS is speaking, also update level (from playback perspective)
                 try:
                     rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2))) / 32768.0
                     self.ui.set_audio_level(min(1.0, rms * 15))
+                    
+                    # Voice interruption: if the user speaks while JARVIS is speaking, silence immediately
+                    threshold = 0.003
+                    try:
+                        import json
+                        from memory.config_manager import BASE_DIR
+                        api_cfg_path = BASE_DIR / "config" / "api_keys.json"
+                        if api_cfg_path.exists():
+                            c = json.loads(api_cfg_path.read_text(encoding="utf-8"))
+                            threshold = float(c.get("mic_sensitivity", 0.003))
+                    except Exception:
+                        pass
+                    
+                    interrupt_threshold = max(0.015, threshold * 3.5)
+                    
+                    if rms > interrupt_threshold:
+                        self._interrupt_frames = getattr(self, "_interrupt_frames", 0) + 1
+                        if self._interrupt_frames >= 5:  # ~100ms of continuous voice
+                            if not self._stop_requested.is_set():
+                                self._stop_requested.set()
+                                print(f"[JARVIS] 🎤 Voice interruption detected! (RMS: {rms:.4f} > {interrupt_threshold:.4f})")
+                                from PyQt6.QtCore import QTimer
+                                QTimer.singleShot(0, self._on_stop_pressed)
+                    else:
+                        self._interrupt_frames = 0
                 except Exception:
                     pass
 
         try:
+            mic_device_idx = None
+            try:
+                import json
+                from memory.config_manager import BASE_DIR
+                api_cfg_path = BASE_DIR / "config" / "api_keys.json"
+                if api_cfg_path.exists():
+                    c = json.loads(api_cfg_path.read_text(encoding="utf-8"))
+                    d = c.get("mic_device", "")
+                    if d != "":
+                        mic_device_idx = int(d)
+            except Exception:
+                pass
+
             with sd.InputStream(
+                device=mic_device_idx,
                 samplerate=SEND_SAMPLE_RATE,
                 channels=CHANNELS,
                 dtype="int16",
@@ -3123,11 +2963,16 @@ class JarvisLive:
                 async for response in self.session.receive():
 
                     if response.data:
-                        if not self._stop_requested.is_set() and not getattr(self, "is_sleeping", False):
+                        if not self._stop_requested.is_set():
                             self.audio_in_queue.put_nowait(response.data)
 
                     if response.server_content:
                         sc = response.server_content
+                        
+                        if getattr(sc, "interrupted", False):
+                            self.ui.write_log("SYS: ⛔ Interrumpido por voz.")
+                            if self._loop:
+                                asyncio.run_coroutine_threadsafe(self._drain_audio_queue(), self._loop)
 
                         if sc.output_transcription and sc.output_transcription.text:
                             txt = _clean_transcript(sc.output_transcription.text)
@@ -3162,23 +3007,20 @@ class JarvisLive:
                         for fc in fcs:
                             print(f"[JARVIS] 📞 {fc.name}")
                             _last_tool = fc.name
-                        async def _handle_tools(fcs_to_run):
-                            nonlocal _last_tool
-                            if len(fcs_to_run) > 1:
-                                tasks = [asyncio.create_task(self._execute_tool(fc)) for fc in fcs_to_run]
-                                fn_responses = list(await asyncio.gather(*tasks))
-                            else:
-                                fn_responses = [await self._execute_tool(fcs_to_run[0])]
-                            try:
-                                await self.session.send_tool_response(
-                                    function_responses=fn_responses
-                                )
-                                _last_tool = None  # only clear AFTER successful send
-                            except Exception as tool_err:
-                                print(f"[JARVIS] ❌ send_tool_response failed: {tool_err}")
-                                
-                        # Ejecutar herramientas en background para no bloquear el receive del websocket
-                        asyncio.create_task(_handle_tools(fcs))
+                        # Execute all tool calls in parallel when there are multiple
+                        if len(fcs) > 1:
+                            tasks = [asyncio.create_task(self._execute_tool(fc)) for fc in fcs]
+                            fn_responses = list(await asyncio.gather(*tasks))
+                        else:
+                            fn_responses = [await self._execute_tool(fcs[0])]
+                        try:
+                            await self.session.send_tool_response(
+                                function_responses=fn_responses
+                            )
+                            _last_tool = None  # only clear AFTER successful send
+                        except Exception as tool_err:
+                            print(f"[JARVIS] ❌ send_tool_response failed: {tool_err}")
+                            raise
         except Exception as e:
             msg  = str(e)
             code = getattr(e, "status_code", 0) or getattr(e, "code", 0) or 0
@@ -3195,7 +3037,21 @@ class JarvisLive:
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play iniciado")
 
+        speaker_device_idx = None
+        try:
+            import json
+            from memory.config_manager import BASE_DIR
+            api_cfg_path = BASE_DIR / "config" / "api_keys.json"
+            if api_cfg_path.exists():
+                c = json.loads(api_cfg_path.read_text(encoding="utf-8"))
+                d = c.get("speaker_device", "")
+                if d != "":
+                    speaker_device_idx = int(d)
+        except Exception:
+            pass
+
         stream = sd.RawOutputStream(
+            device=speaker_device_idx,
             samplerate=RECEIVE_SAMPLE_RATE,
             channels=CHANNELS,
             dtype="int16",
@@ -3227,11 +3083,6 @@ class JarvisLive:
                         for buffered in _jitter_buf:
                             await asyncio.to_thread(stream.write, buffered)
                         _jitter_buf.clear()
-                        
-                        # Wait 300ms to allow OS audio buffer to play out and room echo to decay
-                        # before re-enabling the microphone (prevents Jarvis hearing itself and cutting off)
-                        await asyncio.sleep(0.3)
-                        
                         self.set_speaking(False)
                         self._turn_done_event.clear()
                     continue
@@ -3296,23 +3147,6 @@ class JarvisLive:
                             )
                         except Exception as _vge:
                             print(f"[JARVIS] VisionGuardian init error: {_vge}")
-                            
-                        # Start Notification Watcher
-                        try:
-                            from core.notification_watcher import NotificationWatcher
-                            def _on_notif(app_name, title, body):
-                                self._inject_text(f"[SISTEMA] Acaba de llegar una notificación de {app_name}. Título: {title}. Ofrécele leérsela.")
-                                # Update hologram via thread-safe signal
-                                try:
-                                    html_content = f"<div style='padding: 20px; font-family: Outfit, sans-serif;'><h2 style='color: #f59e0b; margin-top:0;'><i class='fas fa-bell'></i> {app_name}</h2><h3 style='color: white; margin-bottom: 5px;'>{title}</h3><p style='color: rgba(255,255,255,0.8); font-size: 16px; margin-top:0;'>{body}</p></div>"
-                                    self.ui._win._holo_sig.emit("", html_content)
-                                except Exception:
-                                    pass
-
-                            self._notif_watcher = NotificationWatcher(_on_notif)
-                            tg.create_task(self._notif_watcher.start())
-                        except Exception as ne:
-                            print(f"[JARVIS] NotifWatcher error: {ne}")
                         # Auto morning brief (6am–12pm, once per day)
                         _hour = __import__("datetime").datetime.now().hour
                         if 6 <= _hour < 12 and not already_briefed_today():
@@ -3392,9 +3226,9 @@ class JarvisLive:
             self.ui.set_state("THINKING")
 
             # Exponential backoff con jitter para evitar thundering herd
-            # Reducido el retraso de reconexión máximo a 10s (antes 90s) para volver en línea al instante
+            # After 5+ fails: wait up to 90s to let API rate limits recover
             if consecutive_fails > 1:
-                max_delay = 10.0 if consecutive_fails >= 5 else 6.0
+                max_delay = 90.0 if consecutive_fails >= 5 else 12.0
                 reconnect_delay = min(reconnect_delay * 2, max_delay)
             elif consecutive_fails == 0:
                 reconnect_delay = 1.0
@@ -3408,27 +3242,11 @@ class JarvisLive:
 def main():
     # ── Single Instance Lock ──────────────────────────────────────────────────
     import ctypes
+    global _single_instance_mutex
     _single_instance_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "JARVIS_AI_SINGLE_INSTANCE_MUTEX")
     if ctypes.windll.kernel32.GetLastError() == 183: # ERROR_ALREADY_EXISTS
         print("[JARVIS] Ya hay una instancia en ejecución. Cerrando.")
-        try:
-            hwnd = ctypes.windll.user32.FindWindowW(None, "JARVIS-AI-HUD")
-            if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                ctypes.windll.user32.SetForegroundWindow(hwnd)
-        except Exception as e:
-            print(f"[JARVIS] Error al restaurar la ventana activa: {e}")
         sys.exit(0)
-
-    # ── Admin validation ──────────────────────────────────────────────────────
-    try:
-        is_admin = ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
-        is_admin = False
-    if not is_admin:
-        print("[JARVIS] ⚠️ ADVERTENCIA: No se está ejecutando con privilegios de Administrador.")
-        print("[JARVIS] ⚠️ Algunas funciones de control del PC o de terminal podrían fallar.")
-        print("[JARVIS] ⚠️ Se recomienda iniciar JARVIS mediante 'Iniciar JARVIS Beta.vbs'.")
 
     # ── License check ─────────────────────────────────────────────────────────
     # ──────────────────────────────────────────────────────────────────────────
@@ -3446,10 +3264,14 @@ def main():
         
         gemini = cfg.get("gemini_api_key", "").strip()
         openrouter = cfg.get("openrouter_api_key", "").strip()
-        ai_provider = cfg.get("ai_provider", "gemini").strip()
         
-        # If Ollama is the active provider, or if we have at least one cloud key set, we are safe to start
-        if ai_provider == "ollama" or gemini or openrouter:
+        from memory.memory_manager import load_memory, save_memory
+        
+        # Check if name is already set in memory
+        mem = load_memory()
+        existing_name = mem.get("identity", {}).get("name", {}).get("value", "")
+        
+        if gemini and openrouter and existing_name:
             return
             
         from PyQt6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QLineEdit, QPushButton, QMessageBox
@@ -3460,13 +3282,19 @@ def main():
         
         dialog = QDialog()
         dialog.setWindowTitle("Configuración Inicial de JARVIS")
-        dialog.resize(450, 250)
+        dialog.resize(450, 320)
         dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         layout = QVBoxLayout(dialog)
         
-        lbl_info = QLabel("¡Bienvenido a JARVIS!\n\nPor favor, ingresa tus API keys o selecciona Ollama en la configuración.\nEstas se guardarán localmente y de forma segura.")
+        lbl_info = QLabel("¡Bienvenido a JARVIS!\n\nPor favor, ingresa tus API keys y tu nombre para continuar.\nEstos datos se guardarán localmente y de forma segura.")
         lbl_info.setStyleSheet("font-size: 14px; font-weight: bold; margin-bottom: 10px;")
         layout.addWidget(lbl_info)
+        
+        lbl_name = QLabel("¿Cómo quieres que te llame?")
+        layout.addWidget(lbl_name)
+        inp_name = QLineEdit()
+        inp_name.setText(existing_name)
+        layout.addWidget(inp_name)
         
         lbl_gemini = QLabel("Gemini API Key:")
         layout.addWidget(lbl_gemini)
@@ -3475,7 +3303,7 @@ def main():
         inp_gemini.setEchoMode(QLineEdit.EchoMode.Password)
         layout.addWidget(inp_gemini)
         
-        lbl_openrouter = QLabel("OpenRouter API Key (Opcional):")
+        lbl_openrouter = QLabel("OpenRouter API Key:")
         layout.addWidget(lbl_openrouter)
         inp_openrouter = QLineEdit()
         inp_openrouter.setText(openrouter)
@@ -3489,13 +3317,26 @@ def main():
         def on_save():
             g = inp_gemini.text().strip()
             o = inp_openrouter.text().strip()
-            if not g and not o:
-                QMessageBox.warning(dialog, "Error", "Debe proporcionar al menos una API Key de Gemini.")
+            n = inp_name.text().strip()
+            if not g or not o:
+                QMessageBox.warning(dialog, "Error", "Las claves de API son obligatorias.")
                 return
+            if not n:
+                QMessageBox.warning(dialog, "Error", "Por favor, dime cómo quieres que te llame.")
+                return
+                
             cfg["gemini_api_key"] = g
             cfg["openrouter_api_key"] = o
             API_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             API_CONFIG_PATH.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+            
+            # Save name to long term memory
+            memory = load_memory()
+            if "identity" not in memory: memory["identity"] = {}
+            if "name" not in memory["identity"]: memory["identity"]["name"] = {}
+            memory["identity"]["name"]["value"] = n
+            save_memory(memory)
+            
             dialog.accept()
             
         btn_save.clicked.connect(on_save)
@@ -3505,46 +3346,6 @@ def main():
             sys.exit(0)
 
     _ensure_both_api_keys()
-
-    # Smart User Name Verification for First-Time Setup
-    def _ensure_user_name():
-        cfg = {}
-        if API_CONFIG_PATH.exists():
-            try:
-                cfg = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        
-        user_name = cfg.get("user_name", "").strip()
-        if user_name:
-            return
-            
-        from PyQt6.QtWidgets import QApplication, QInputDialog
-        # We need app instance before dialogs
-        app = QApplication.instance() or QApplication(sys.argv)
-        
-        name, ok = QInputDialog.getText(
-            None, 
-            "Configuración Inicial - JARVIS", 
-            "¿Cómo desea que lo llame, señor?", 
-            text="Señor"
-        )
-        if ok and name.strip():
-            cfg["user_name"] = name.strip()
-        else:
-            cfg["user_name"] = "Señor"
-            
-        API_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        API_CONFIG_PATH.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
-
-    _ensure_user_name()
-    
-    # Iniciar bot de Telegram en segundo plano
-    try:
-        from core.telegram_bot import start_telegram_listener
-        start_telegram_listener()
-    except Exception as e:
-        print(f"[Telegram] Error al intentar arrancar el listener: {e}")
 
     ui = JarvisUI("face.png")
 
@@ -3641,11 +3442,6 @@ def main():
 
     threading.Thread(target=runner, daemon=True).start()
     ui.root.mainloop()
-
-    # Terminación forzada a nivel de sistema operativo para liberar handles de cámara,
-    # micrófono, sockets y el mutex de instancia única al instante sin esperas ni deadlocks
-    import os
-    os._exit(0)
 
 if __name__ == "__main__":
     main()
